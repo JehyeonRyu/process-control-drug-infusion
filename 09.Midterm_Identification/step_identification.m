@@ -1,6 +1,6 @@
 % step_identification.m
-% cpc_drug.mdl 계단 시험 그래프(흰 배경) 재생성 + 도식법 식별값 RMSE + CSV
-% 조건: t0 = 1 min, 0 -> 2 ug/kg/min, 다른 약물 0, 외란 플래그 0, 0~20 min
+% Regenerates the step-test figures (white background) for cpc_drug.mdl, computes RMSE
+% of the graphically identified models, and writes a CSV summary.
 clear; clc; close all;
 
 here   = fileparts(mfilename('fullpath'));
@@ -15,14 +15,14 @@ set_param(mdl, 'StopTime', '20');
 
 t0 = 1; du = 2;
 TEAL = [15 139 141]/255; SLATE = [90 107 123]/255; GRAY = [150 150 150]/255; INK = [43 43 43]/255;
-FONT = 'Malgun Gothic';
+FONT = 'Arial';
 
-% 도식법 식별값 [K tau theta]  (tau, theta 단위 min)
+% Graphically identified parameters [K tau theta] (tau, theta in min)
 P.G11 = [-5.990 0.684 1.086];  P.G21 = [11.977 0.683 1.092];
 P.G12 = [ 3.010 2.141 2.157];  P.G22 = [ 4.993 5.218 2.153];
 fopdt = @(p, t) p(1)*du*(1 - exp(-max(t - t0 - p(3), 0)/p(2)));
 
-% ---------- 실험 3개: 기준(약 없음), SNP 계단, DPM 계단 ----------
+% ---------- three runs: baseline (no drug), SNP step, DPM step ----------
 runs = {'base', 0, 0; 'SNP', du, 0; 'DPM', 0, du};
 D = struct();
 for r = 1:3
@@ -39,28 +39,28 @@ for r = 1:3
 end
 close_system(mdl, 0);
 
-% ---------- 그림 1: 기준 상태 ----------
+% ---------- figure 1: baseline ----------
 d = D.base;
 f = newfig(1600, 900);
 ax = subplot(2,1,1); plot(d.t, d.MAP, 'Color', TEAL, 'LineWidth', 1.4); styl(ax, 'MAP (mmHg)', [116 124]);
-title(ax, 'MAP — 약물 주입 없음 (SNP = DPM = 0)', 'FontName', FONT, 'Color', INK);
+title(ax, 'MAP - no infusion (SNP = DPM = 0)', 'FontName', FONT, 'Color', INK);
 ax = subplot(2,1,2); plot(d.t, d.CO, 'Color', SLATE, 'LineWidth', 1.4); styl(ax, 'CO (mL/kg/min)', [126 134]);
-title(ax, 'CO — 약물 주입 없음 (SNP = DPM = 0)', 'FontName', FONT, 'Color', INK);
+title(ax, 'CO - no infusion (SNP = DPM = 0)', 'FontName', FONT, 'Color', INK);
 xlabel(ax, 'Time (min)'); savefig2(f, figDir, 'fig_baseline');
 
-% ---------- 그림 2,3: 계단 응답 원자료 ----------
+% ---------- figures 2-3: raw step responses ----------
 for nm = {'SNP', 'DPM'}
     n = nm{1}; d = D.(n);
     f = newfig(1600, 1000);
     ax = subplot(3,1,1); stairs(d.t, d.(n), 'Color', INK, 'LineWidth', 1.6);
     styl(ax, [n ' (\mug/kg/min)'], [-0.3 2.5]);
-    title(ax, sprintf('%s 계단 입력 0 → %d (t = %d min), 다른 약물 = 0', n, du, t0), 'FontName', FONT, 'Color', INK);
+    title(ax, sprintf('%s step 0 -> %d (t = %d min), other drug = 0', n, du, t0), 'FontName', FONT, 'Color', INK);
     ax = subplot(3,1,2); plot(d.t, d.MAP, 'Color', TEAL, 'LineWidth', 1.4); styl(ax, 'MAP (mmHg)', []);
     ax = subplot(3,1,3); plot(d.t, d.CO, 'Color', SLATE, 'LineWidth', 1.4); styl(ax, 'CO (mL/kg/min)', []);
     xlabel(ax, 'Time (min)'); savefig2(f, figDir, ['fig_step_' n]);
 end
 
-% ---------- 그림 4~7: 경로별 실제 vs 식별 모델 ----------
+% ---------- figures 4-7: measured vs identified model, per path ----------
 paths = {'G11','SNP','MAP','MAP (mmHg)', 120; 'G21','SNP','CO','CO (mL/kg/min)', 130;
          'G12','DPM','MAP','MAP (mmHg)', 120; 'G22','DPM','CO','CO (mL/kg/min)', 130};
 fid = fopen(fullfile(here, 'fit_summary.csv'), 'w');
@@ -76,13 +76,13 @@ for i = 1:4
     f = newfig(1600, 900);
     ax = subplot(3,1,1); stairs(d.t, d.(n), 'Color', INK, 'LineWidth', 1.6);
     styl(ax, [n ' (\mug/kg/min)'], [-0.3 2.5]);
-    title(ax, sprintf('입력: %s 0 → %d (t = %d min)', n, du, t0), 'FontName', FONT, 'Color', INK);
+    title(ax, sprintf('Input: %s 0 -> %d (t = %d min)', n, du, t0), 'FontName', FONT, 'Color', INK);
     ax = subplot(3,1,[2 3]);
     plot(d.t, yy, 'Color', GRAY, 'LineWidth', 1.1); hold(ax, 'on');
     plot(d.t, ym, 'Color', TEAL, 'LineWidth', 2.4);
     styl(ax, ylab, []);
     title(ax, sprintf('%s: %s → %s   (RMSE = %.2f)', g, n, y, rmse), 'FontName', FONT, 'Color', INK);
-    legend(ax, {'Patient (Simulink, 잡음 포함)', sprintf('Identified FOPDT  K=%.3f, \\tau=%.3f, \\theta=%.3f', p)}, ...
+    legend(ax, {'Patient (Simulink, with noise)', sprintf('Identified FOPDT  K=%.3f, \\tau=%.3f, \\theta=%.3f', p)}, ...
         'Location', 'best', 'FontName', FONT, 'FontSize', 12, 'Box', 'off');
     xlabel(ax, 'Time (min)'); savefig2(f, figDir, ['fig_' g]);
 end

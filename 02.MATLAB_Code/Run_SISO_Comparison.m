@@ -13,7 +13,7 @@ rawDir = fullfile(projectDir,'01.Raw_Data');
 figureDir = fullfile(projectDir,'04.Figures');
 
 resultDir = fullfile(projectDir, ...
-    '05.Analysis_Results','폐루프 성능 평가');
+    '05.Analysis_Results','Closedloop_Performance');
 
 %% 2. Experiment settings
 

@@ -10,7 +10,7 @@ projectDir = fileparts(codeDir);
 figureDir = fullfile(projectDir,'04.Figures');
 
 resultDir = fullfile(projectDir, ...
-    '05.Analysis_Results','제어기 설계 및 안정성');
+    '05.Analysis_Results','Design_and_Stability');
 
 %% 2. Load selected detuning factor
 

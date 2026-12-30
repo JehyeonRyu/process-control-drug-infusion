@@ -14,7 +14,7 @@ settingDir = fullfile(projectDir, ...
     '06.Simulation_Settings');
 
 resultDir = fullfile(projectDir, ...
-    '05.Analysis_Results','제어기 설계 및 안정성');
+    '05.Analysis_Results','Design_and_Stability');
 
 %% 2. Load selected controller
 

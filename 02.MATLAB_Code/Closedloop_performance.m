@@ -9,9 +9,9 @@ modelDir = fullfile(projectDir,'03.Simulink_Models');
 figureDir = fullfile(projectDir,'04.Figures');
 resultDir = fullfile(projectDir,'05.Analysis_Results');
 settingDir = fullfile(projectDir,'06.Simulation_Settings');
-identDir = fullfile(resultDir,'모델식별 및 검증');
-designDir = fullfile(resultDir,'제어기 설계 및 안정성');
-closedDir = fullfile(resultDir,'폐루프 성능 평가');
+identDir = fullfile(resultDir,'Identification');
+designDir = fullfile(resultDir,'Design_and_Stability');
+closedDir = fullfile(resultDir,'Closedloop_Performance');
 
 
 load(fullfile(rawDir,'Closedloop_Setpoint.mat'));
