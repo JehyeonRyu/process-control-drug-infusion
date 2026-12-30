@@ -1,14 +1,38 @@
-# Multivariable PI Control of a Drug Infusion System (MAP · CO)
+# Multivariable PI Control of a Drug Infusion System
 
-Process Control term project, 2026 — study repository
+**Holding mean arterial pressure and cardiac output at target with two interacting drugs.**
 
-Two drugs, **SNP** (sodium nitroprusside, a vasodilator) and **DPM** (dopamine, an inotrope), are infused to hold a patient's **MAP** (mean arterial pressure) and **CO** (cardiac output) at target simultaneously — a 2×2 MIMO control problem. The plant is the Simulink simulated-patient model `cpc_drug.mdl`, and the work proceeds in this order:
+![MATLAB](https://img.shields.io/badge/MATLAB-R2026a-0076A8)
+![Simulink](https://img.shields.io/badge/Simulink-model--based-D95319)
+![Topic](https://img.shields.io/badge/control-2%C3%972%20MIMO-2B8A8A)
+![Method](https://img.shields.io/badge/design-FOPDT%20%C2%B7%20RGA%20%C2%B7%20ITAE%20PI-555)
 
-**Identification → RGA pairing → ITAE PI design → closed-loop stability → SISO vs MV-SISO → detuning → disturbance rejection → decoupling study**
+Two drugs — **SNP** (sodium nitroprusside, a vasodilator) and **DPM** (dopamine, an inotrope) — are infused to hold a patient's **MAP** (mean arterial pressure) and **CO** (cardiac output) at target at the same time. Each drug moves both outputs, and SNP moves them in opposite directions, so the loops fight each other. The plant is the Simulink simulated-patient model `cpc_drug.mdl`.
+
+```
+Identification  →  RGA pairing  →  ITAE PI design  →  Closed-loop stability
+                                                              ↓
+          Decoupling study  ←  Disturbance rejection  ←  Detuning  ←  SISO vs MV-SISO
+```
 
 > All results are specific to the simulated-patient model and the test conditions chosen here. Clinical applicability was not validated.
 
-📘 **[Core Summary](notes/drug-infusion-core-summary.md)** — the full study note: method, reasoning behind each decision, and review questions.
+---
+
+### Start Here
+
+| If you want to… | Go to |
+|---|---|
+| Understand the whole project in one read | **[Core Summary](notes/drug-infusion-core-summary.md)** — method, reasoning, and review questions |
+| See the headline numbers | [Results at a Glance](#results-at-a-glance) below |
+| Run the analysis yourself | [Execution Order](#execution-order) |
+| Read the formal write-up | [`07.Reports/`](07.Reports) · [`08.Presentation/`](08.Presentation) *(Korean)* |
+
+**The three things this project actually demonstrates:**
+
+1. **RGA screens, stability analysis decides.** RGA only mildly favored Cross pairing (0.556 vs 0.444), but closing both loops showed Diagonal was outright unstable.
+2. **Single-loop margin does not predict multivariable performance.** Direct synthesis had the better GM (3.14 vs 2.13) yet lost on every two-loop metric.
+3. **Interaction is not always harmful.** Decoupling removed the cross-coupling *and* the helpful interaction, more than doubling CO deviation under disturbance — so it was rejected.
 
 ---
 
