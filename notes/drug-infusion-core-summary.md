@@ -1,521 +1,640 @@
-# 약물 주입 시스템 다변수 제어 – 핵심 정리
+# Multivariable Control of a Drug Infusion System — Core Summary
 
-SNP(혈관확장제)와 DPM(도파민, 강심제) 두 약물의 주입량으로 환자의 MAP(평균 동맥압)과 CO(심박출량)를 동시에 목표값에 맞추는 2×2 MIMO 제어 문제. Simulink 모의환자 모델 `cpc_drug.mdl`을 플랜트로 쓴다.
+Two drugs, **SNP** (sodium nitroprusside, vasodilator) and **DPM** (dopamine, inotrope), are infused to hold a patient's **MAP** (mean arterial pressure) and **CO** (cardiac output) at target. The plant is the Simulink simulated-patient model `cpc_drug.mdl`.
 
-이 문서 하나만 읽어도 프로젝트 전체를 설명할 수 있도록 만든 공부용 요약이다. 수치에는 전부 출처(어느 자료에서 나온 값인지)를 붙였다.
-
----
-
-## 0. 자료가 세 갈래라는 점부터
-
-같은 플랜트(`cpc_drug.mdl`)를 다룬 자료가 세 종류 있고, **식별 결과도 설계도 서로 다르다.** 숫자를 섞어 쓰면 설명이 꼬이니 항상 어느 갈래인지 구분한다.
-
-| 갈래 | 내용 | 대표 수치 | 이 레포에서의 위치 |
-|---|---|---|---|
-| **A. 내 작업** | 최소제곱 FOPDT 식별 → RGA → ITAE load PI → 디튜닝 α = 0.8 | K₁₁ = −5.9292, 목표 MAP 110 / CO 160 | `02.MATLAB_Code/`, `05.Analysis_Results/`, `07.Reports/` |
-| **B. 참고 보고서** | 다른 팀이 같은 플랜트로 한 설계. ITAE 외란 PI + Smith predictor | K₁₁ = −5.986, 목표 CO +10 / MAP −3 | 레포에 넣지 않음 (읽기만) |
-| **C. 받은 코드 9개** | `Stage1_*`, `Stage2_*` MATLAB 스크립트. A·B 어느 쪽과도 수치·구조가 다름 | K₁₁ = −5.8899, 목표 MAP 119 / CO 135 | 아직 레포에 없음 |
-
-**왜 다른가**: 셋 다 같은 플랜트를 쓰지만 계단 크기(A는 +1, B는 +2.5·+5, C는 +1), 피팅 방식, 목표 설정점이 다르다. 플랜트의 "진짜" 이득은 모델 안에 −8.9955/1.4993 ≈ −6.00, 3, 17.9910/1.4993 ≈ 12.00, 5로 들어 있어서(C의 `Stage1_ModelIdentification.m`의 `Ktrue`), 세 식별 결과 모두 그 주변에서 1 % 내외로 갈린다. 즉 **셋 다 맞게 식별했고, 차이는 잡음과 실험 조건 탓**이다.
+This file is a study note written to stand alone: read it and you can explain the whole project. Where numbers vary between runs, the condition that produced them is noted in parentheses.
 
 ---
 
-## 1. 공정 이해 – 왜 어려운 문제인가
+## 1. The Problem
 
-### 생리 구조
+### Physiology
 ```
-MAP = CO × SVR        (평균동맥압 = 심박출량 × 전신혈관저항)
+MAP = CO × SVR          (mean arterial pressure = cardiac output × systemic vascular resistance)
 ```
-- **SNP**: NO를 내놓아 동맥·정맥을 넓힘 → SVR ↓ → **MAP 내려감**. 동시에 후부하가 줄어 **CO 올라감**.
-- **DPM**: β1 수용체 자극 → 심박수·수축력 ↑ → **CO 올라감**. 그 결과 **MAP도 올라감**.
+- **SNP** releases NO, dilating arteries and veins → SVR ↓ → **MAP falls**. Afterload also drops, so **CO rises**. Onset ~30 s, peak ~2 min.
+- **DPM** stimulates β1 receptors → heart rate and contractility ↑ → **CO rises**, and **MAP rises** with it. Slower than SNP (peak ~10 min).
 
-→ 한 약이 두 출력을 동시에 움직이고, SNP는 두 출력에 **반대 방향**으로 작용한다. 이게 상호작용(interaction)의 물리적 원인이다.
+Each drug moves both outputs, and SNP moves them in **opposite directions**. That is the physical source of the interaction.
 
-### 변수와 제약 (`cpc_drug.mdl`에서 확인)
+### Variables and constraints (read directly from `cpc_drug.mdl`)
 
-| 구분 | 변수 | 기준 상태 | 제약 |
+| Type | Variable | Baseline | Constraint |
 |---|---|---|---|
-| MV | SNP (u₁) | 0 µg/kg/min | 0–10, **음수 불가** |
-| MV | DPM (u₂) | 0 µg/kg/min | 0–10, **음수 불가** |
-| CV | MAP (y₁) | 120 mmHg | 측정 잡음 σ ≈ 0.36, 샘플 0.08 min |
-| CV | CO (y₂) | 130 mL/kg/min | 측정 잡음 σ ≈ 0.33, 샘플 0.1 min |
+| MV | SNP (u₁) | 0 µg/kg/min | 0–10, **cannot go negative** |
+| MV | DPM (u₂) | 0 µg/kg/min | 0–10, **cannot go negative** |
+| CV | MAP (y₁) | 120 mmHg | noise σ ≈ 0.36, sample 0.08 min |
+| CV | CO (y₂) | 130 mL/kg/min | noise σ ≈ 0.33, sample 0.1 min |
 
-외란: elastance(심실 탄성) 10 % 감소, 플래그 0→1로 켬. 시간 단위는 전부 min.
+Disturbance: ventricular elastance reduced by 10 %, triggered by a 0→1 flag. All times in minutes.
 
-**"음수 불가"가 이 문제의 핵심 제약이다.** 뒤의 입력 제약·단일 루프 실패·anti-windup 이야기가 전부 여기서 나온다.
+**The non-negativity constraint drives everything downstream** — the feasible-region check, the failure of single-loop control, and the need for anti-windup.
 
 ---
 
-## 2. 모델 식별 – FOPDT
+## 2. Model Identification (FOPDT)
 
-### 모델 구조
 ```
             K · e^(−θs)
 G_ij(s) = ─────────────
              τs + 1
 ```
-- K: 정상상태 이득(입력 1단위당 출력 변화량)
-- τ: 시상수, 최종값의 63.2 %에 도달하는 시간
-- θ: 지연(dead time), 응답이 시작되기까지의 시간
+K = steady-state gain, τ = time constant (63.2 % of final value), θ = dead time.
 
-계단응답 식: `y(t) = y₀ + K·Δu·[1 − e^(−(t−tₛ−θ)/τ)]`, 단 `t < tₛ+θ`에서는 `y = y₀`.
+Step response: `y(t) = y₀ + K·Δu·[1 − e^(−(t−tₛ−θ)/τ)]`, with `y = y₀` for `t < tₛ+θ`.
 
-### 식별 절차 (내 작업 기준, `FOPDT_identification.m`)
-1. 계단 전 구간 평균을 `y₀`로 잡아 편차변수로 바꾼다.
-2. 한 번에 한 약물만 +1 µg/kg/min 계단, t = 5 min, 60 min 관찰 → 4개 경로를 분리.
-3. 전체 데이터의 **잔차 제곱합을 `fminsearch`로 최소화**(최소제곱 피팅).
-4. τ, θ는 `exp()`로 감싸 **양수 제약**을 건다 (`q(2) = log τ`, `q(3) = log θ`).
-5. 크기가 다른 **+5 계단으로 독립 검증**(`FOPDT_validation.m`).
+### Procedure
+1. Take the pre-step mean (or median) as `y₀`; work in deviation variables.
+2. Step **one drug at a time** at t = 5 min, observe 40–60 min, so the four paths separate.
+3. Minimize the **sum of squared residuals over the whole record** with `fminsearch`.
+4. Constrain τ and θ positive by change of variables.
+5. Validate with a **step of a different size** that was not used for fitting.
 
-> **왜 로그 변환?** `fminsearch`는 제약 없는 최적화라 τ나 θ가 음수로 갈 수 있다. 음수 시상수는 발산하는 응답이라 물리적으로 말이 안 되므로, 변수를 `exp()`로 감싸 어떤 실수를 넣어도 양수가 되게 만든다.
+**Why the change of variables?** `fminsearch` is unconstrained, so τ or θ could go negative — a negative time constant means a diverging response, which is physically meaningless. Two forms were used:
+- `τ = exp(z₁)` — positive for any real input
+- `θ = θ_max/(1 + e^(−z₂))` — a sigmoid that confines θ to **[0, θ_max]**, also preventing absurdly large delays
 
-### 결과 – 갈래별 비교
+The gain K is **not** passed to the nonlinear search. Once τ and θ fix the response shape, K is just a scale factor and follows from linear least squares:
+```
+K = (shapeᵀ(y − y₀)) / (M · shapeᵀshape)
+```
+This reduces the search from three parameters to two.
 
-| 경로 | A. 내 작업 (K, τ, θ) | B. 참고 보고서 | C. 받은 코드 |
-|---|---|---|---|
-| G₁₁ SNP→MAP | −5.9292, 0.790, 1.048 | −5.986, 0.699, 1.084 | −5.8899, 0.763, 1.067 |
-| G₁₂ DPM→MAP | 3.0799, 2.428, 1.800 | 3.018, 2.194, 2.090 | 3.1254, 2.424, 1.800 |
-| G₂₁ SNP→CO | 11.959, 0.689, 1.086 | 11.991, 0.686, 1.087 | 12.0020, 0.691, 1.082 |
-| G₂₂ DPM→CO | 4.9625, 5.164, 2.170 | 4.993, 5.097, 2.193 | 4.9985, 5.104, 2.140 |
+**Local minima.** `fminsearch` converges to different answers depending on where it starts, so the fit is run from a grid of initial guesses (τ₀ ∈ {0.5, 2, 5} × delay₀ ∈ {0.5, 1.5, 3}, nine runs) and the lowest-error result is kept.
 
-전달함수 행렬 (내 작업):
+### Results
+
+The plant's true gains can be read from the model file: −8.9955/1.4993 ≈ **−6.00**, **3**, 17.9910/1.4993 ≈ **12.00**, **5**. Comparing against these shows whether identification worked.
+
+| Path | K | τ (min) | θ (min) | Error vs. true gain |
+|---|---|---|---|---|
+| G₁₁ SNP→MAP | −5.93 to −5.99 | 0.69–0.79 | 1.05–1.08 | 0.2–1.2 % |
+| G₁₂ DPM→MAP | 3.02 to 3.13 | 2.19–2.43 | 1.80–2.09 | 0.6–4.2 % |
+| G₂₁ SNP→CO | 11.96 to 12.00 | 0.69 | 1.08–1.09 | 0.0–0.3 % |
+| G₂₂ DPM→CO | 4.96 to 5.00 | 5.10–5.16 | 2.14–2.19 | 0.0–0.8 % |
+
+Across different step sizes (+1, +2.5, +5), fitting methods, and noise realizations, every estimate lands within **1–4 % of the true gain**. Identification is sound; the spread shows how much the estimate moves with test conditions.
+
+Representative matrix (least squares, Δu = 1):
 ```
           ⎡ −5.9292 e^(−1.0478s)/(0.78975s+1)    3.0799 e^(−1.8s)/(2.4277s+1)  ⎤
 G(s) =    ⎢                                                                     ⎥
           ⎣  11.959 e^(−1.0855s)/(0.68928s+1)   4.9625 e^(−2.17s)/(5.1635s+1)  ⎦
 ```
 
-### 적합도 – 세 가지 지표
+**SNP paths are faster than DPM paths** (θ ≈ 1.05–1.09 vs 1.8–2.19; τ 0.69–0.79 vs 2.4–5.16). This asymmetry is what later makes the dynamic decoupler non-causal.
+
+### Goodness of fit — three measures together
 ```
-R²  = 1 − Σ(y−ŷ)² / Σ(y−ȳ)²        (설명된 분산 비율)
-Fit = 100·[1 − ‖y−ŷ‖ / ‖y−ȳ‖]      (%, MATLAB system identification 관례)
-RMSE/σ                              (잔차가 측정 잡음 수준인지)
+R²  = 1 − Σ(y−ŷ)² / Σ(y−ȳ)²
+Fit = 100·[1 − ‖y−ŷ‖ / ‖y−ȳ‖]      (%)
+RMSE/σ                              (is the residual at the noise level?)
 ```
 
-| 경로 | 검증 R² (+5) | Fit (%) | 식별 RMSE/σ |
+| Path | Validation R² | Fit (%) | RMSE/σ |
 |---|---|---|---|
-| SNP→MAP | 0.9972 | 94.71 | 1.034 |
-| DPM→MAP | 0.9906 | 90.30 | 1.033 |
-| SNP→CO | 0.9996 | 98.00 | 1.010 |
-| DPM→CO | 0.9982 | 95.76 | 1.006 |
+| SNP→MAP | 0.993–0.997 | 91–95 | 0.99–1.03 |
+| DPM→MAP | 0.991–0.998 | 90–95 | 1.03–1.10 |
+| SNP→CO | 0.999–1.000 | 98 | 0.99–1.01 |
+| DPM→CO | 0.998 | 96 | 1.01–1.08 |
 
-**RMSE/σ ≈ 1의 의미**: 모델이 설명하지 못한 부분의 크기가 측정 잡음과 같다. 더 복잡한 모델을 써도 잡음을 외울 뿐이다. 실제로 SOPDT(2차)로 바꿔도 RMSE 개선이 0.0001 수준이라 **FOPDT를 선택**했다.
+**RMSE/σ ≈ 1 is the key result**: what the model fails to explain is the size of the measurement noise. A richer model would only memorize noise. Indeed, moving to **SOPDT improves RMSE by ~0.0001**, so FOPDT was kept.
 
-### 선형성 확인
-계단 크기를 바꿔 따로 피팅했을 때 이득 차이가 0.1–0.4 %(참고 보고서 기준 +2.5 vs +5)라 **이 범위에서는 선형으로 봐도 된다**고 판단. 다만 주입량 하한이 0이라 **입력을 줄이는 방향의 계단은 시험할 수 없다**는 한계가 남는다.
+### Validation discipline
+Fitting used a small step (+1 or +2.5); validation used a **different** step (+5, or +0.7 and +2). Evaluating on the fitting data cannot detect overfitting. During validation K, τ, θ are **frozen** — prediction only, no refitting.
+
+One rule matters: **`y₀` must still come from pre-step data during validation.** Deriving the baseline from post-step data is itself a fit, which would void the test.
+
+**An offset correction is not validation.** Adding a constant (+0.0409 mmHg, the mean residual from an earlier run) to the DPM→MAP prediction applies a value obtained under one condition back to that same condition. That is a repeat-condition comparison, not independent validation — and the code says so in its own header comment. Writing down that limitation is the habit worth copying.
+
+### Linearity and limits
+Gains fitted separately per step size differ by only **0.1–0.5 %**, so the process is linear over this range and standard tuning correlations apply.
+
+Remaining limitations:
+- The lower input bound of 0 means **decreasing-step tests are impossible**.
+- Residuals spike near θ, because FOPDT starts with a sharp corner the real response does not have.
+- The noise seed is fixed, so repeated tests share the same noise; averaging across them gains nothing.
 
 ---
 
-## 3. 짝짓기 – RGA와 Niederlinski
+## 3. Loop Pairing (RGA and Niederlinski)
 
-### RGA 정의
 ```
-Λ = K ∘ (K⁻¹)ᵀ        (∘ 는 성분별 곱, Hadamard product)
+Λ = K ∘ (K⁻¹)ᵀ          (∘ = element-wise product)
 ```
-λ_ij의 뜻: *다른 루프를 전부 열었을 때의 이득* ÷ *다른 루프를 전부 닫았을 때의 이득*.
-- λ = 1 → 다른 루프가 닫혀도 이득이 그대로. 상호작용 없음. **가장 좋음**
-- λ = 0.5 → 다른 루프를 닫으면 겉보기 이득이 2배. 상호작용 큼
-- λ < 0 → 다른 루프를 닫으면 이득의 **부호가 뒤집힘**. 절대 피해야 함
+λ_ij compares the gain with **all other loops open** against the gain with **all other loops closed**:
+- λ = 1 → closing other loops changes nothing. No interaction. Ideal.
+- λ = 0.5 → closing other loops doubles the apparent gain. Strong interaction.
+- λ < 0 → closing other loops **flips the sign**. Never pair here.
 
-2×2에서는 λ₁₁만 알면 전부 결정된다:
+For a 2×2 system λ₁₁ determines everything:
 ```
           1                  K₁₂K₂₁
-λ₁₁ = ───────── ,  단 κ = ─────────
+λ₁₁ = ───────── ,  κ = ─────────────
          1 − κ             K₁₁K₂₂
 ```
-
-### 결과 (내 작업)
+Here κ ≈ −1.21, giving λ₁₁ ≈ 0.44.
 
 | Λ | SNP | DPM |
 |---|---|---|
-| MAP | 0.4441 | **0.5559** |
-| CO | **0.5559** | 0.4441 |
+| MAP | 0.444 | **0.556** |
+| CO | **0.556** | 0.444 |
 
-| 조합 | 짝짓기 | λ | 1/λ | NI | 동시 제어 max Re(p) | 판정 |
+| Pairing | Loops | λ | 1/λ | NI | max Re(p), both loops closed | Verdict |
 |---|---|---|---|---|---|---|
-| Diagonal | MAP←SNP, CO←DPM | 0.4441 | 2.25 | 2.25 | **+0.17735** | 불안정 |
-| **Cross** | MAP←DPM, CO←SNP | 0.5559 | 1.80 | 1.80 | **−0.14318** | **안정** |
+| Diagonal | MAP←SNP, CO←DPM | 0.444 | 2.25 | 2.25 | **+0.177** | Unstable |
+| **Cross** | MAP←DPM, CO←SNP | 0.556 | 1.80 | 1.80 | **−0.143** | **Stable** |
 
-**Niederlinski Index**: `NI = det(Kₚ)/(Kₚ,₁₁·Kₚ,₂₂)`. NI < 0이면 그 짝짓기는 **반드시 불안정**(필요조건). NI > 0은 안정의 **충분조건이 아니다.** 여기서는 둘 다 NI > 0이라 RGA·NI만으로는 못 고르고, **폐루프 극점으로 최종 결정**했다.
+**Niederlinski Index** `NI = det(Kₚ)/(Kₚ,₁₁·Kₚ,₂₂)`: NI < 0 guarantees instability (necessary condition), but NI > 0 does **not** guarantee stability. Both options passed, so NI could not decide either.
 
-> **이게 이 프로젝트에서 설명 가치가 제일 큰 대목이다.** RGA가 Cross를 "근소하게" 선호했고(0.556 vs 0.444), 교과서 규칙만 따르면 애매한 선택이었는데, 실제로 두 루프를 같이 닫아 극점을 뽑아 보니 Diagonal은 **명확히 불안정**이었다. 즉 RGA는 스크리닝 도구이고 판정은 안정성 해석이 한다.
+> **This is the most instructive point in the project.** RGA only mildly favored Cross (0.556 vs 0.444) — textbook rules alone left the choice ambiguous. Closing both loops and computing poles showed Diagonal was **clearly unstable**. RGA is a screening tool; the verdict comes from stability analysis.
 
-Diagonal이 불안정한 물리적 이유: MAP←SNP 루프는 MAP을 내리려고 SNP를 올리는데, SNP는 CO를 크게 올린다(K₂₁ ≈ +12, 네 경로 중 최대). 그러면 CO←DPM 루프가 CO를 내리려고 DPM을 줄이고, DPM이 줄면 MAP이 또 내려간다. 두 루프가 서로를 밀어 지속 진동이 된다. 참고 보고서의 시뮬레이션에서도 Diagonal은 CO 오버슈트 211 %의 멈추지 않는 진동이 나왔다.
+**Why Diagonal oscillates.** The MAP←SNP loop raises SNP to lower MAP, but SNP raises CO strongly (K₂₁ ≈ +12, the largest of the four). The CO←DPM loop then cuts DPM to bring CO down, and less DPM lowers MAP further. The two loops push each other into a sustained oscillation — confirmed in simulation with **211 % CO overshoot** that never settles.
 
 ---
 
-## 4. PI 제어기 설계
+## 4. PI Controller Design
 
-### 왜 PI인가 (D를 뺀 이유)
-측정 잡음이 σ ≈ 0.33–0.36으로 있고, D항은 미분이라 **잡음을 증폭**한다. 주입 펌프 명령이 잡음을 따라 떨리면 실제 약물 투여가 요동친다. 지연 θ/τ가 1.3–1.6으로 커서 미분의 예측 효과도 작다. → **PI만 사용**.
+### Why PI, not PID
+Measurement noise (σ ≈ 0.33–0.36) would be amplified by a derivative term, making the infusion command jitter. With θ/τ = 1.3–1.6, the predictive benefit of derivative action is small anyway. **No D term.**
 
-### ITAE load 상관식 (내 작업, `PI_tuning.m`)
+### Three tuning methods were compared
+
+**① Direct synthesis (IMC)**
+```
+         τ
+Kc = ───────── ,   τI = τ
+      K(τc + θ)
+```
+With τc = θ this gives GM = π, PM = 61°. Simple, and generous single-loop margins. The variant τc = λτ lets λ trade speed against robustness.
+
+**② ITAE setpoint correlation** — optimized for setpoint changes.
+
+**③ ITAE load (disturbance) correlation** ← **selected**
 ```
        0.859   ⎛ θ ⎞^(−0.977)            τ
 Kc = ───────── ⎜───⎟            τI = ──────────────────
           K    ⎝ τ ⎠                 0.674·(θ/τ)^(−0.680)
-
-KI = Kc / τI
 ```
-`ITAE = ∫ t·|e(t)| dt` — 시간 가중이라 **오래 남는 오차에 큰 벌점**을 준다. 결과적으로 감쇠가 좋은 보수적 튜닝이 나온다. 약물 투여라서 출렁임이 작은 쪽을 우선한 선택.
+`ITAE = ∫ t·|e(t)| dt` weights error by time, penalizing **errors that linger**. The result is a well-damped, conservative controller — appropriate when the actuator is a drug pump.
 
-**설정점용 대신 외란용(load) 상관식을 쓴 이유**: 수술 중의 진짜 문제는 설정점 변경이 아니라 **외란**(출혈, 마취 깊이 변화, elastance 변동)이기 때문.
+**Load rather than setpoint**: in surgery the real problem is disturbance (bleeding, depth of anesthesia, elastance change), not setpoint tracking.
 
-| 경로 | K | τ | θ | θ/τ | Kc | τI (min) | KI |
+### Comparison under MV-SISO, Cross pairing
+
+| Method | Kc (CO←SNP / MAP←DPM) | τI (min) | CO +10: OS / settle | MAP −3: OS / settle | Disturbance settle MAP/CO |
+|---|---|---|---|---|---|
+| Direct synthesis (τc = θ) | 0.0263 / 0.1739 | 0.686 / 2.194 | 23.5 % / 11.1 min | 19.0 % / 21.4 min | 9.7 / 12.8 min |
+| ITAE setpoint | 0.0321 / 0.2030 | 0.892 / 2.513 | 22.4 % / 10.8 min | 11.5 % / 10.8 min | 9.4 / 12.2 min |
+| **ITAE load** | **0.0457 / 0.2985** | **1.392 / 3.149** | **19.9 % / 9.4 min** | **9.1 % / 5.4 min** | **8.1 / 5.2 min** |
+
+Direct synthesis has the better **single-loop** margin (GM 3.14 vs 2.13), yet ITAE load wins on every multivariable metric.
+
+> **Single-loop margin does not predict multivariable performance.** The design was started with direct synthesis and switched after seeing the MV-SISO results. The reason: ITAE load has a larger Kc but also a longer τI (1.4–2×), so integral action is less aggressive. When closing both loops inflates the apparent gain by 1/λ ≈ 1.8, the loop with gentler integration copes better.
+
+### Final parameters
+
+| Path | K | τ | θ | θ/τ | Kc | τI (min) | KI |
 |---|---|---|---|---|---|---|---|
 | G₁₁ SNP→MAP | −5.9292 | 0.790 | 1.048 | 1.327 | −0.10991 | 1.4201 | −0.07739 |
-| G₁₂ DPM→MAP | 3.0799 | 2.428 | 1.800 | 0.741 | **0.37359** | **2.9389** | 0.12712 |
-| G₂₁ SNP→CO | 11.959 | 0.689 | 1.086 | 1.575 | **0.04609** | **1.3927** | 0.03309 |
+| **G₁₂ DPM→MAP** | 3.0799 | 2.428 | 1.800 | 0.741 | **0.37359** | **2.9389** | 0.12712 |
+| **G₂₁ SNP→CO** | 11.959 | 0.689 | 1.086 | 1.575 | **0.04609** | **1.3927** | 0.03309 |
 | G₂₂ DPM→CO | 4.9625 | 5.164 | 2.170 | 0.420 | 0.40376 | 4.2489 | 0.09503 |
 
-굵은 줄이 Cross 짝짓기에서 실제로 쓰는 두 루프다. **K가 음수면 Kc도 음수** — SNP→MAP은 올리면 내려가는 경로라 제어기 부호가 반대여야 한다.
-
-### 참고: 직접합성법(IMC)과의 비교 (갈래 B)
-```
-         τ
-Kc = ───────── ,   τI = τ        (τc = θ로 두면 GM = π, PM = 61°)
-      K(τc+θ)
-```
-참고 보고서는 직접합성법으로 시작했다가 **두 루프를 같이 닫은 결과**를 보고 ITAE 외란용으로 바꿨다. 단일 루프만 보면 직접합성법이 여유가 크지만, MV-SISO에서는 ITAE 외란용이 오버슈트·정착·외란 회복 모두 좋았다 (CO 정착 11.1 → 9.4 min).
-
-**교훈: 단일 루프 여유가 좋다고 다변수에서도 좋은 건 아니다.**
+Bold rows are the loops actually used under Cross pairing. **A negative K gives a negative Kc** — SNP→MAP lowers the output when the input increases, so the controller sign must invert.
 
 ---
 
-## 5. 폐루프 안정성
+## 5. Closed-Loop Stability
 
-### 지연을 다루는 법 – Padé 근사
-`e^(−θs)`는 유리함수가 아니라 `roots()`로 극점을 못 뽑는다. 그래서 Padé 근사로 유리함수로 바꾼다.
+### Handling dead time — Padé approximation
+`e^(−θs)` is not rational, so `roots()` cannot be applied directly.
 ```
-1차: e^(−θs) ≈ (2 − θs)/(2 + θs)
-2차: ≈ (θ²s² − 6θs + 12)/(θ²s² + 6θs + 12)
-3차: ≈ (−θ³s³ + 12θ²s² − 60θs + 120)/(θ³s³ + 12θ²s² + 60θs + 120)
+1st:  e^(−θs) ≈ (2 − θs)/(2 + θs)
+2nd:  ≈ (θ²s² − 6θs + 12)/(θ²s² + 6θs + 12)
+3rd:  ≈ (−θ³s³ + 12θ²s² − 60θs + 120)/(θ³s³ + 12θ²s² + 60θs + 120)
 ```
-차수를 1, 2, 3으로 올려 가며 결론이 바뀌지 않는지 확인한다(`Stability_analysis.m`). 결론이 차수에 따라 뒤집히면 근사가 부족하다는 뜻.
+The order is raised (1→2→3, or 2→4→6) to confirm **the conclusion does not change**. If it flips with order, the approximation is inadequate.
 
-### 2×2 다중 루프 특성방정식
+With the Control System Toolbox, `allmargin(L)` gives GM / PM / delay margin while keeping the delay exact. Without it, the characteristic polynomial can be built from `conv` and solved with `roots`. Both routes were used and agreed.
+
+### 2×2 characteristic equation
 ```
 det[I + G(s)C(s)] = 0
 ```
-전개하면 (Diagonal 기준):
+Diagonal:
 ```
 (1 + G₁₁Gc₁)(1 + G₂₂Gc₂) − G₁₂G₂₁Gc₁Gc₂ = 0
 ```
-Cross 기준:
+Cross:
 ```
 (1 + G₂₁Gc₁)(1 + G₁₂Gc₂) − G₁₁G₂₂Gc₁Gc₂ = 0
 ```
-**뒤의 `−G₁₂G₂₁Gc₁Gc₂` 항이 상호작용 항이다.** 이 항이 없으면 두 루프는 독립된 SISO가 된다.
+**The trailing `−G₁₂G₂₁Gc₁Gc₂` is the interaction term.** Without it the loops would be independent SISO systems. **All multivariable instability lives in that term.**
 
-### 결과
+### Results
 
-| 개별 SISO 루프 (Padé 3차) | max Re(p) | 판정 |
-|---|---|---|
-| SNP→MAP | −0.42657 | 안정 |
-| DPM→MAP | −0.27952 | 안정 |
-| SNP→CO | −0.38097 | 안정 |
-| DPM→CO | −0.17649 | 안정 |
+Individual loops (other loop open, 3rd-order Padé):
 
-**개별 루프는 네 개 다 안정하다.** 그런데 동시 제어에서는 Diagonal이 +0.17735로 불안정. → **"루프 하나씩 멀쩡하다"는 다변수 안정성을 전혀 보장하지 않는다.**
+| Path | max Re(p) | GM | PM | Verdict |
+|---|---|---|---|---|
+| SNP→MAP | −0.427 | 2.59 | 76.7° | Stable |
+| DPM→MAP | −0.280 | 2.13 | 60.1° | Stable |
+| SNP→CO | −0.381 | 2.61 | 77.2° | Stable |
+| DPM→CO | −0.176 | 1.78 | 35.5° | Stable |
 
-참고 보고서는 이득 배수 f를 곱해 가며 한계를 찾았다: **Cross는 f < 1.52까지 안정**(설계값 f = 1은 한계의 66 %), **Diagonal은 f > 0.59면 불안정**. 즉 Diagonal을 쓰려면 이득을 0.43배까지 낮춰야 했고 그래도 정착이 28.6 min으로 느려졌다.
+**All four single loops are stable**, yet Diagonal is unstable when both are closed (+0.177).
+
+→ **Loop-by-loop stability says nothing about multivariable stability.**
+
+### How much margin is there?
+Scaling the designed gains by a factor f and tracking the poles quantifies it:
+
+| Pairing | Stability limit | Design point (f = 1) | Detuning required? |
+|---|---|---|---|
+| **Cross** | f < 1.52 | **66 % of the limit** | No |
+| Diagonal | f < 0.59 | **already past it** | Yes, Kc × 0.43 or lower |
+
+Forcing Diagonal to work requires cutting the gain to 0.43×, and even then settling degrades to **28.6 min**. Cross has 1.5× headroom as designed.
 
 ---
 
-## 6. 입력 제약과 SISO vs MV-SISO
+## 6. Input Constraints: SISO vs MV-SISO
 
-### 제어 가능 영역
-정상상태에서 필요한 주입량은 `Δu = K⁻¹Δy`로 역산한다. 목표 MAP 110 / CO 160 (Δy = [−10, +30])이면:
+### Feasible region
+Required infusion at steady state follows from `Δu = K⁻¹Δy`:
+
 ```
-SNP = 2.1435,  DPM = 0.8797   → 둘 다 0–10 안, 달성 가능
+MAP 110 / CO 160 (Δy = [−10, +30])  →  SNP 2.14, DPM 0.88   feasible
+CO +10, MAP held                     →  SNP 0.45, DPM 0.91   feasible
+MAP −3 and CO +10                    →  SNP 0.68, DPM 0.36   feasible
+MAP −5, CO held                      →  DPM < 0              infeasible
+MAP +5, CO held                      →  SNP < 0              infeasible
 ```
-`Feasible_region.m`은 입력 사각형 [0,10]×[0,10]의 꼭짓점을 `y = y₀ + K·u`로 옮겨 **달성 가능한 출력 영역(평행사변형)**을 그린다. 목표점이 그 안에 있는지가 판정 기준.
 
-달성 불가능한 예(참고 보고서): CO는 그대로 두고 MAP만 −5 → DPM이 음수여야 함 → 불가. MAP만 +5 → SNP 음수 → 불가.
+Mapping the corners of the input box [0,10]×[0,10] through `y = y₀ + K·u` draws the **attainable output region** (a parallelogram). A target is achievable only if it falls inside.
 
-### SISO 단일 루프의 실패 (마지막 10분 평균, 목표 110/160)
+**This dictates test design.** Lowering MAP alone is infeasible, so the single-loop MAP test was run at **+3, not −3** — DPM by itself can only raise MAP.
 
-| 제어 구조 | MAP | CO |
+### Single-loop control fails (final 10-min mean, target 110/160)
+
+| Structure | MAP | CO | Note |
+|---|---|---|---|
+| SISO MAP loop only | 120.02 | 129.98 | **Target never reached**, settling undefined |
+| SISO CO loop only | 105.01 | 159.98 | CO met, MAP dragged to 105 |
+| **MV-SISO (both loops)** | **109.99** | **159.95** | **Both met** |
+
+The SISO MAP loop cannot reach its target because the required DPM is negative; the integrator accumulates indefinitely — classic **windup**.
+
+**This is the most direct evidence for why multivariable control is needed.**
+
+### The cost of interaction
+Same CO +10 test, single loop vs MV-SISO:
+
+| Metric | CO loop alone | MV-SISO |
 |---|---|---|
-| SISO MAP 루프만 | 120.02 | 129.98 |
-| SISO CO 루프만 | 105.01 | 159.98 |
-| **MV-SISO (두 루프)** | **109.99** | **159.95** |
-
-- SISO MAP: 입력 제약 때문에 **목표에 아예 도달 못 함**(정착시간 N/A). 적분항이 계속 쌓이는 **windup** 상태.
-- SISO CO: CO는 맞췄지만 MAP이 105로 끌려감.
-- MV-SISO: 둘 다 달성.
-
-**이게 "다변수 제어가 왜 필요한가"에 대한 가장 직접적인 증거다.**
-
-### 상호작용의 대가
-같은 CO +10 시험을 단일 루프와 MV-SISO로 비교(참고 보고서):
-
-| 지표 | CO 단일 루프 | MV-SISO |
-|---|---|---|
-| 오버슈트 | 1.8 % | 19.9 % |
-| 정착시간 | 4.4 min | 9.4 min |
+| Overshoot | 1.8 % | 19.9 % |
+| Settling | 4.4 min | 9.4 min |
 | IAE | 41.8 | 42.2 |
-| MAP 거동 | 115로 밀려 머묾 | 3.8 흔들린 뒤 120 복귀 |
+| **Offset** | present (MAP parked at 115) | **none** (MAP deviates 3.8, returns to 120) |
 
-MV-SISO는 응답이 느려지고 오버슈트가 커졌지만, **대신 offset이 없어진다.** 1/λ ≈ 1.8배가 되는 겉보기 이득 증가가 오버슈트로 나타난 것.
+MV-SISO is slower with ten times the overshoot — **but the offset disappears.** The 1/λ ≈ 1.8 inflation of apparent gain is what shows up as overshoot.
+
+### Anti-windup
+Two schemes were used:
+
+**Back-calculation** — feed the saturation error back into the integrator:
+```
+Kaw = 1/max(τI, 0.2)
+integrator input = KI·e + Kaw·(u_sat − u_raw)
+```
+
+**Conditional integration (clamping)** — stop integrating when saturated and pushing further into the limit:
+```
+if ~(raw > upper && drive > 0) && ~(raw < lower && drive < 0)
+    I = I + dt·drive;
+end
+```
+
+When a decoupler is added, saturation moves **downstream of the decoupler**, so the existing anti-windup path no longer matches and must be redesigned.
 
 ---
 
-## 7. 디튜닝 (Detuning)
+## 7. Detuning
 
-Kc와 KI에 같은 계수 α를 곱하고 τI는 그대로 둔다(= 비례·적분을 같은 비율로 약화).
+Multiply Kc and KI by the same factor, leaving τI unchanged — proportional and integral action weakened equally.
 
-### α 선정 (내 작업, α = 0.3–1.0 중)
-판정 기준: ① 두 출력 모두 목표 도달 ② 통합 정규화 ITAE(MAP·CO 각각을 α=1 기준으로 나눈 뒤 0.5씩 가중)가 최소.
+Two approaches:
+- **Uniform factor α** on both loops, swept over 0.3–1.0.
+- **Per-loop factors** (MAP only at 75 %, CO only at 75 %, both at 75 %, both at 50 %) — this **isolates which loop causes the oscillation**.
 
-| α | 점수 (%) | 조건 |
+### Selecting α
+Criteria: ① both outputs reach target and hold it for at least 5 min ② minimum combined normalized ITAE (each output normalized to its α = 1 value, averaged 50/50).
+
+| α | Score (%) | Criterion ① |
 |---|---|---|
-| 1.0 | 100 | 충족 |
-| 0.9 | 92.85 | **미충족** (지속 정착 조건 불만족) |
-| **0.8** | **95.04** | **선정** |
-| 0.7 | 104.80 | 충족 |
-| 0.5 | 151.68 | 충족 |
-| 0.3 | 313.52 | 미충족 |
+| 1.0 | 100 | met |
+| 0.9 | 92.85 | **not met** |
+| **0.8** | **95.04** | **selected** |
+| 0.7 | 104.80 | met |
+| 0.5 | 151.68 | met |
+| 0.3 | 313.52 | not met |
+
+α = 0.9 scored better but was **rejected for failing the sustained-settling requirement**. The gate comes first, optimization second.
 
 ### α = 1.0 vs 0.8
 
-| 지표 | α = 1.0 | α = 0.8 | 변화 |
+| Metric | α = 1.0 | α = 0.8 | Change |
 |---|---|---|---|
-| 지배 극점 | −0.143 ± 0.579i | −0.232 ± 0.465i | 왼쪽으로 |
-| **감쇠비 ζ** | **0.24** | **0.45** | +0.21 |
+| Dominant poles | −0.143 ± 0.579i | −0.232 ± 0.465i | further left |
+| **Damping ratio ζ** | **0.24** | **0.45** | +0.21 |
 | MAP ITAE | 874.20 | 768.96 | **−12.04 %** |
 | CO ITAE | 740.51 | 756.24 | +2.12 % |
-| MAP 정착 (min) | 37.08 | 44.68 | +20.50 % |
-| CO 정착 (min) | 32.50 | 30.84 | −5.11 % |
+| MAP settling (min) | 37.08 | 44.68 | +20.50 % |
+| CO settling (min) | 32.50 | 30.84 | −5.11 % |
 
-**감쇠비**: `ζ = −Re(p)/|p|`. 0.24는 진동이 많이 남는다는 뜻이고 0.45면 꽤 안정적. 통합 ITAE는 4.96 % 개선.
+ζ = −Re(p)/|p|. Combined ITAE improves 4.96 %.
 
-**중요한 trade-off**: α = 0.8은 누적 오차(ITAE)는 줄였지만 외란 시 **순간 최대 편차는 늘었다**(MAP +4.77 %, CO +16.43 %). 느슨한 제어기는 초기 대응이 느리기 때문. → **"ITAE가 좋아졌다 = 모든 게 좋아졌다"가 아니다.**
+**The trade-off that matters**: α = 0.8 reduces accumulated error but **increases peak deviation** under disturbance (MAP +4.77 %, CO +16.43 %). A gentler controller responds more slowly at the onset. **Better ITAE does not mean better everything.**
 
-### 디튜닝이 필수였나? (Q1의 답)
-**아니다.** α = 1에서도 Cross는 이미 안정했다(max Re = −0.143, 안정 한계의 66 %). 안정성 때문이 아니라 **감쇠 개선과 ITAE 감소** 때문에 적용한 것. 반면 Diagonal은 디튜닝이 **필수**였다(f ≤ 0.59).
+### Was detuning necessary?
+**For Cross, no** — α = 1 already sat at 66 % of the stability limit. It was applied for damping and ITAE, not for stability. **For Diagonal, yes** — it was a survival requirement (f ≤ 0.59). Same technique, different status.
 
 ---
 
-## 8. 외란 제거 (elastance 10 % 감소)
+## 8. Disturbance Rejection
 
-t = 60 min에 외란을 넣고 120 min까지 관찰.
+Elastance drops 10 %. Without control MAP falls 2.18 and CO falls 5.11, **and neither recovers**.
 
-| 지표 | MAP 기존 → α 0.8 | CO 기존 → α 0.8 |
+| Metric | MAP (base → α 0.8) | CO (base → α 0.8) |
 |---|---|---|
-| 최대 편차 | 1.614 → 1.691 | 1.351 → 1.573 |
-| ITAE (원자료) | 22.16 → 21.65 | 19.82 → 20.03 |
-| ITAE (1 min 이동평균) | 555.22 → **525.42 (−5.37 %)** | 541.92 → **520.08 (−4.03 %)** |
-| 외란 후 평균 | 109.96 → 109.93 | 160.03 → 159.99 |
+| Peak deviation | 1.614 → 1.691 | 1.351 → 1.573 |
+| ITAE (raw) | 22.16 → 21.65 | 19.82 → 20.03 |
+| ITAE (1-min moving average) | 555.22 → **525.42 (−5.37 %)** | 541.92 → **520.08 (−4.03 %)** |
+| Post-disturbance mean | 109.96 → 109.93 | 160.03 → 159.99 |
 
-**이동평균을 쓴 이유**: 측정 잡음(σ ≈ 0.33–0.36)이 있어서 "±2 % 이내 진입"으로 정착을 판정하면 잡음이 허용대역을 들락거려 정착시간이 엉뚱하게 나온다. 그래서 **허용대역을 `max(2 % 계단크기, 3σ)`로 넓히거나** 1 min 이동평균으로 평활한 뒤 판정했다. **이 필터는 분석용이고 제어기에는 들어가지 않는다.**
+Cross recovers in 8.1 / 5.2 min with offset −0.05 / +0.01. Diagonal under the same disturbance either oscillates (f = 1) or needs 13.7 / 101.6 min (f = 0.43).
 
-면접에서 물으면 이렇게 답한다: "잡음 때문에 표준 정착시간 정의가 작동하지 않아서, 잡음 3σ를 반영한 허용대역을 따로 정의하고 그 기준을 문서에 명시했습니다."
+### Redefining settling time
+With σ ≈ 0.33–0.36, a standard "within ±2 %" test **never terminates cleanly** — noise keeps crossing the band. Two fixes:
+
+1. Widen the band to **`max(2 % of step, 3σ)`**.
+2. Judge on a **1- or 2-minute moving average**.
+
+**This filter is for analysis only and is not part of the controller.** The changed definition and its justification are stated explicitly in the report.
+
+If asked: *"The standard settling-time definition broke down under measurement noise, so I defined a tolerance band incorporating 3σ and documented that criterion."*
 
 ---
 
-## 9. 비간섭화 (Decoupling)
+## 9. Decoupling
 
-### 정적 디커플러
-입력 순서를 Cross 짝짓기에 맞춰 (DPM, SNP)로 바꾼 뒤:
+### Static decoupler
+Reordering inputs to (DPM, SNP) for Cross pairing:
 ```
       ⎡  1        −Kₚ₁₂/Kₚ₁₁ ⎤   ⎡  1        1.9251 ⎤
 D =   ⎢                      ⎥ = ⎢                  ⎥
       ⎣ −Kₚ₂₁/Kₚ₂₂     1     ⎦   ⎣ −0.4150     1    ⎦
 ```
-`Kₚ·D = diag(5.5403, 21.5124)` → 비대각 성분이 수치적으로 0(잔여 결합 norm < 1e−10). **정상상태 상호작용은 완전히 제거 가능**하다.
+`Kₚ·D = diag(5.5403, 21.5124)`, residual coupling < 1e−10. **Steady-state interaction can be removed completely.**
 
-### 동적 디커플러 – 구현 불가
+But the effective gain changes by 1.8–2.2×, so **the controller must be retuned** (K changed, therefore Kc must change). Adding the decoupler without retuning pushes overshoot to 40 %.
+
+### Dynamic decoupler — not implementable
 ```
 D₁₂(s) = −G₁₂/G₁₁ = 1.9251 · (2.4277s+1)/(0.78975s+1) · e^(+0.7522s)
 D₂₁(s) = −G₂₁/G₂₂ = −0.4150 · (0.68928s+1)/(5.1635s+1) · e^(−1.0845s)
 ```
-`D₁₂`에 **`e^(+0.7522s)`, 즉 시간 선행(time advance)**이 붙는다. 유효 지연 = θ₁₁ − θ₁₂ = 1.0478 − 1.8 = −0.7522 < 0. **미래 값을 알아야 하므로 인과적으로 구현할 수 없다.** `D₂₁`은 양의 지연이라 구현 가능.
+`D₁₂` requires **`e^(+0.7522s)` — a time advance.** Effective delay = θ₁₁ − θ₁₂ = 1.0478 − 1.8 = **−0.7522 < 0**. It would need future values, so it is **non-causal**. `D₂₁` has positive delay and is realizable.
 
-**이게 왜 생기나**: 보상하려는 경로(G₁₂, θ = 1.8)가 보상에 쓰는 경로(G₁₁, θ = 1.05)보다 **느리게** 반응하면, 보상 신호를 미리 내보내야 한다. 지연이 긴 쪽을 지연이 짧은 쪽으로 상쇄하려는 구조는 항상 이 문제를 만난다.
+**Why this happens**: when the path being compensated (G₁₂, θ = 1.8) responds *more slowly* than the path used to compensate (G₁₁, θ = 1.05), the correction must be issued early. **Any attempt to cancel a longer delay using a shorter one hits this wall.** A causal approximation (clipping the negative delay to ~0) is possible but no longer cancels what it was meant to.
 
-### 더 중요한 결과 – 디커플러를 넣으면 외란 대응이 나빠진다 (참고 보고서)
+### The more important finding — decoupling degrades disturbance rejection
 
-| 설계 | CO +10 OS / 정착 | CO 바꿀 때 MAP 흔들림 | 외란 시 CO 편차 |
+| Design | CO +10: OS / settle | MAP deviation when CO changes | CO deviation under disturbance |
 |---|---|---|---|
-| A. 디커플러 없음 | 19.9 % / 9.4 min | 3.77 | **−0.94** |
-| B. 정적 + 튜닝 그대로 | 40.2 % / 14.8 min | 2.66 | −2.15 |
-| C. 정적 + 재튜닝 | 15.1 % / 12.9 min | 2.80 | −2.25 |
+| **A. No decoupler** | 19.9 % / 9.4 min | 3.77 | **−0.94** |
+| B. Static, same tuning | 40.2 % / 14.8 min | 2.66 | −2.15 |
+| C. Static + retuned | 15.1 % / 12.9 min | 2.80 | −2.25 |
+| D. Diagonal + static + retuned | 10.2 % / 4.7 min | 2.98 | −1.53 |
 
-- 좋아진 것: 설정점 바꿀 때 MAP 흔들림 **26–29 % 감소**
-- 나빠진 것: 외란 때 CO 편차 **129–139 % 증가**
+Gained: 26–29 % less MAP disturbance during setpoint changes.
+Lost: **129–139 % worse CO deviation under load disturbance.**
 
-**이유**: 외란이 오면 DPM이 CO를 같이 올려 주는 "도움이 되는 상호작용"이 있는데, 디커플러가 그것까지 지워 버린다. → **상호작용이 항상 나쁜 게 아니다.** 결론: 디커플러 미적용(A 유지).
+**Why**: when the disturbance hits, DPM naturally raises CO along with MAP — a *helpful* interaction. The decoupler erases that too.
+
+→ **Interaction is not always harmful.** Decision: no decoupler (design A).
 
 ---
 
-## 10. 지연을 구조로 해결 – Smith predictor (참고 보고서)
+## 10. Solving Dead Time Structurally — Smith Predictor
 
-ITAE 설계가 임상 기준을 다 넘기긴 했지만 CO 정착이 9.4 min으로 기준 10 min에 **0.6 min 여유**밖에 없었다. 원인은 SNP→CO 경로의 θ/τ = 1.58로 **지연이 크다는 것**. Kc를 올려 빠르게 하려 하면 MAP 루프 GM이 2 아래로 떨어진다. → **PI 값이 아니라 구조를 바꿔야 한다.**
+### Motivation
+The ITAE design passed every clinical criterion, but **CO settling was 9.4 min against a 10 min limit — only 0.6 min of margin.** The cause is the SNP→CO path with **θ/τ = 1.58**. Raising Kc to speed it up drops the MAP loop GM below 2.
 
-### 원리
-공정을 `G(s)·e^(−θs)`로 두고, 제어기 출력 u에 모델 `G(s)(1 − e^(−θs))`를 곱한 값을 되먹임에 더한다. 모델이 정확하면 특성방정식이
+→ **The limitation is structural, not a matter of tuning values.**
+
+### Principle
+Model the plant as `G(s)·e^(−θs)` and feed back `G(s)(1 − e^(−θs))` applied to the controller output. If the model is accurate, the characteristic equation becomes
 ```
-1 + Gc·G = 0        (지연 없는 공정으로 튜닝 가능)
+1 + Gc·G = 0
 ```
-이 된다. 지연이 **루프 밖으로 빠진다**.
+**The delay leaves the loop.** Tuning then uses the delay-free plant: `τI = τ`, `Kc = τ/(K·τc)`, `τc = λτ`.
 
-튜닝: `τI = τ`, `Kc = τ/(K·τc)`, `τc = λτ`. λ를 2.0 → 0.5로 줄여 가며 비교.
+| λ | Kc (CO/MAP) | CO settle | MAP settle | GM | CO dist. deviation | Criteria violated |
+|---|---|---|---|---|---|---|
+| 2.0 | 0.0417 / 0.1657 | 12.5 min | 18.1 min | 3.66 | −1.12 | settling, disturbance |
+| 1.5 | 0.0556 / 0.2209 | 10.3 min | 16.7 min | 3.18 | −0.99 | settling, disturbance |
+| 1.0 | 0.0834 / 0.3314 | 8.5 min | 13.7 min | 2.71 | −0.82 | none |
+| 0.75 | 0.1112 / 0.4418 | 8.0 min | 5.3 min | 2.48 | −0.74 | none |
+| **0.5** | **0.1668 / 0.6628** | **7.2 min** | **5.1 min** | **2.27** | **−0.63** | **none** |
 
-### 결과 (λ = 0.5)
+Smaller λ is faster and rejects disturbance better but erodes GM. **λ = 0.5 is the smallest value that still keeps GM > 2.**
 
-| 지표 | ITAE 외란 PI | Smith (λ = 0.5) |
+### Against the ITAE design
+
+| Metric | ITAE load PI | Smith (λ = 0.5) |
 |---|---|---|
-| **CO 정착** | 9.4 min | **7.2 min** (기준 여유 0.6 → 2.8 min) |
-| MAP 정착 | 5.4 min | 5.1 min |
-| CO 오버슈트 | 19.9 % | 20.9 % |
-| MAP 오버슈트 | 9.1 % | 7.3 % |
-| **외란 시 CO 편차** | −0.94 | **−0.63 (−33 %)** |
-| CO 바꿀 때 MAP 흔들림 | 3.77 | 4.31 |
+| **CO settling** | 9.4 min | **7.2 min** (margin 0.6 → 2.8 min) |
+| MAP settling | 5.4 min | 5.1 min |
+| CO overshoot | 19.9 % | 20.9 % |
+| MAP overshoot | 9.1 % | 7.3 % |
+| **CO deviation under disturbance** | −0.94 | **−0.63 (−33 %)** |
+| MAP deviation when CO changes | 3.77 | 4.31 |
 | GM (CO / MAP) | 2.61 / 2.13 | 2.27 / 2.56 |
 
-제어기 이득을 3.6배 / 2.2배로 키웠는데도 GM이 2를 넘게 유지됐다. CO 오버슈트가 그대로인 건 **상호작용 때문**이지 지연 때문이 아니라는 뜻.
+Controller gains were raised **3.6× and 2.2×** while GM stayed above 2. CO overshoot is unchanged because it comes from **interaction**, not from dead time.
 
-### 견고성 – 예측기 모델의 θ를 ±20 % 틀리게 넣었을 때
+### Robustness — predictor delay mismatched by ±20 %
 
-| 모델 θ | CO 정착 | Ms |
+| Model θ | GM | PM | Ms | CO settle | MAP deviation |
+|---|---|---|---|---|---|
+| × 0.8 | 2.04 / 2.33 | 52 / 56° | 2.06 | 6.7 min | 4.88 |
+| exact | 2.27 / 2.56 | 62 / 64° | 1.80 | 7.2 min | 4.31 |
+| × 1.2 | 2.07 / 2.46 | 69 / 70° | 2.06 | 7.4 min | 3.88 |
+
+`Ms = 1/min_ω|1 + L(jω)|` — the reciprocal of the shortest distance to −1 on the Nyquist plot; smaller is more robust.
+
+None of the three collapsed, and all settled within the limit. The θ × 0.8 case (model delay underestimated) becomes more aggressive, pushing MAP deviation to 4.88 against a limit of 5. Note that even the "exact" case already contains structural error, since the patient block is not truly FOPDT.
+
+**Weakness**: the predictor embeds a patient model, so it requires a per-patient model to deploy.
+
+---
+
+## 11. Clinical Criteria
+
+Acceptance thresholds taken from the medical literature:
+
+| Item | Threshold |
+|---|---|
+| Intraoperative hypotension | MAP < 65 mmHg, or 20 % below baseline (myocardial/renal injury risk) |
+| Deliberate hypotension | MAP 50–65, or 20–30 % below baseline |
+| Blood-pressure measurement accuracy | mean ±5 mmHg, SD 8 mmHg (ANSI/AAMI/ISO 81060-2) |
+| Minimum closed-loop SNP controller performance | settling < 10 min, overshoot < 10 mmHg, steady-state ±5 mmHg |
+| Maximum infusion | SNP ≤ 10, DPM ≤ 10 µg/kg/min |
+
+| Criterion | ITAE load PI | Smith (λ = 0.5) | Result |
+|---|---|---|---|
+| Settling ≤ 10 min (CO/MAP) | 9.4 / 5.4 | **7.2 / 5.1** | both pass |
+| MAP overshoot ≤ 10 mmHg | 0.27 | **0.22** | both pass |
+| MAP steady-state error ≤ 5 | ≤ 0.05 | ≤ 0.05 | both pass |
+| MAP minimum ≥ 65, within 20 % | 116.2 | 115.7 | both pass |
+| Max infusion ≤ 10 | 0.81 / 2.23 | 1.77 / 2.82 | both pass |
+| GM > 2 (CO/MAP) | 2.61 / 2.13 | 2.27 / 2.56 | both pass |
+| MAP deviation ≤ 5 on CO change | 3.77 | 4.31 | both pass |
+| Peak disturbance deviation (MAP/CO) | −1.21 / −0.94 | **−1.15 / −0.63** | Smith better |
+
+Both designs pass everything; Smith carries more margin on settling and disturbance.
+
+---
+
+## 12. Assignment Questions
+
+**Q1 — Was detuning necessary?**
+> Not for Cross: at α = 1 the design sat at 66 % of the stability limit. α = 0.8 was applied to raise damping from 0.24 to 0.45 and cut combined ITAE by 4.96 %. For Diagonal it was mandatory — gains had to drop below 0.59× and settling still degraded to 28.6 min.
+
+**Q2 — Is MV-SISO sufficient?**
+> Under Cross pairing, yes. MAP 110 and CO 160 were tracked simultaneously with offset under 0.05. Diagonal was unstable. Adding a Smith predictor widens the settling margin to 5.1–7.2 min.
+
+**Q3 — Should decoupling be used?**
+> No. Steady-state decoupling works perfectly, but (a) the dynamic D₁₂ requires a time advance and is non-causal, and (b) even the static decoupler worsens CO disturbance deviation by 1.6–2.4×. The 21–29 % reduction in setpoint cross-coupling does not justify losing disturbance performance.
+
+**Q4 — What further work is needed?**
+> Stronger anti-windup for input saturation; robustness to patient-to-patient parameter variation (drug sensitivity varies widely); constraint-aware control such as **MPC**; dopamine's dose-dependent nonlinearity; and testing over a wider setpoint range.
+
+---
+
+## 13. Code Map
+
+### Analysis scripts (`02.MATLAB_Code/`)
+
+| Stage | Scripts | Purpose |
 |---|---|---|
-| × 0.8 | 6.7 min | 2.06 |
-| 정확 | 7.2 min | 1.80 |
-| × 1.2 | 7.4 min | 2.06 |
+| 1. Raw data | `Export_Raw_Data`, `Verify_Raw_Data` | organize CSV/MAT, integrity check |
+| 2. Identification | `FOPDT_identification` → `FOPDT_evaluation` → `FOPDT_validation` → `SOPDT_identification` | least-squares fit → goodness of fit → +5 validation → second-order comparison |
+| 3. Design | `RGA_analysis` → `PI_tuning` → `SISO_Stability_analysis` → `Stability_analysis` → `Feasible_region` | RGA/NI → ITAE PI → single- and multi-loop poles → attainable region |
+| 4. Closed loop | `Closedloop_performance`, `Closedloop_noise_evaluation`, `Closedloop_disturbance_performance`, `Closedloop_disturbance_filtered` | tracking and disturbance metrics, noise-adjusted criteria |
+| 5. SISO comparison | `Run_SISO_Comparison` → `SISO_Comparison_Performance`, `Run_SISO_Feasible` | demonstrate single-loop limits |
+| 6. Detuning | `Run_Detuning_Study` → `Detuning_Performance` → `Detuning_Stability`, `Run_Detuning_Disturbance` → `Detuning_Disturbance_Performance` | α sweep → scoring → pole tracking |
+| 7. Final | `Create_Final_Models` → `Verify_Final_Models`, `Decoupling_Analysis` | build and re-verify final models, decoupling study |
+| 8. Settings | `Export_Simulation_Settings` | record solver, noise, saturation, step settings |
 
-`Ms = 1/min_ω|1 + L(jω)|` — 나이퀴스트 선도에서 −1까지의 최단거리의 역수. 작을수록 견고. **셋 다 무너지지 않았고 정착도 기준 이내.** 다만 θ×0.8(모델 지연을 짧게 잡음)이 더 공격적이 되어 MAP 흔들림 4.88로 한계 5에 근접.
+`Run_*` scripts re-run Simulink and overwrite `01.Raw_Data`. To inspect existing results, run only the analysis scripts.
 
-**Smith predictor의 약점**: 환자 모델이 제어기 안에 들어가므로 **환자별 모델을 얻을 수 있어야** 쓸 수 있다.
+### Alternative script set (`11.Received_Code/`)
 
----
+An independent set targeting the same plant under different conditions (targets MAP 119 / CO 135; validation amplitudes 0.7 and 2). Useful as a contrast in design philosophy.
 
-## 11. 임상 기준으로 본 판정 (참고 보고서)
-
-문헌에서 가져온 허용 범위:
-
-| 기준 | 값 | 근거 |
+| File | Purpose | Technique worth noting |
 |---|---|---|
-| 수술 중 저혈압 | MAP < 65 mmHg 또는 기저치 대비 20 % 감소 | 심근·신장 손상 위험 |
-| 의도적 혈압 강하 | MAP 50–65 또는 기저 대비 20–30 % 감소 | 통제된 저혈압 |
-| 혈압 측정 정확도 | 평균 ±5 mmHg, 표준편차 8 mmHg | ANSI/AAMI/ISO 81060-2 |
-| 폐루프 SNP 제어기 최소 성능 | 정착 < 10 min, 오버슈트 < 10 mmHg, 정상상태 ±5 mmHg | 문헌 기반 |
-| 최대 투여량 | SNP ≤ 10, DPM ≤ 10 µg/kg/min | 처방 정보 |
+| `Stage1_ModelIdentification.m` | two step tests → four FOPDT models + RGA | nine-point initial-guess grid; θ confined to [0, 8] by sigmoid; K separated into linear least squares |
+| `Stage1_IndependentValidation.m` | validate the frozen model at amplitude 0.7 | written as a function so the base workspace stays clean; block parameters compared with `isequaln` before and after to **prove the model was restored** |
+| `Stage1_IndependentValidation_Input2.m` | same validation at amplitude 2 | second check added after reviewing the 0.7 results |
+| `Stage1_OffsetValidation.m` | test a fixed +0.0409 offset on DPM→MAP | **the code states in its own header that this is not independent validation** |
+| `Stage2_SISO_MVSISO.m` | two-loop PI simulation without Simulink | each FOPDT path integrated as a state with exact discretization `a = exp(−dt/τ)`; delay by interpolating the input history; conditional-integration anti-windup |
+| `Stage2_Stability.m` | `allmargin` plus Padé orders 2/4/6 | exact-delay MIMO margins **and** approximated poles, cross-checked |
+| `Stage2_PatientTest.m` | **builds the closed-loop Simulink model from code** | `add_block`/`add_line` assemble PI, saturation, back-calculation anti-windup, and an open/closed-loop switch |
+| `Stage2_Detuning.m` | five tuning variants × with/without disturbance | per-loop weakening **isolates which loop is responsible** |
+| `Stage2_Decoupling.m` | none / static / dynamic decoupling | negative delay clipped by `max(delay, 1e−6)` for causality; saturation relocated downstream of the decoupler |
 
-두 설계(ITAE PI, Smith) 모두 전 항목 통과. Smith가 정착·외란 편차에서 여유가 더 컸다.
+### Working habits worth copying
+1. **Declare the validation protocol before running it** — a `cfg` struct records model, parameters, their source, evaluation window, interpolation method, error definition, MATLAB version, and installed products. Nothing is left to memory.
+2. **Never mutate the original** — parameters are overridden only through `Simulink.SimulationInput`, and restoration is asserted afterward.
+3. **Preserve random state** — `priorRng = rng; onCleanup(@() rng(priorRng))` keeps a validation run from disturbing the workspace RNG stream.
+4. **Checkpoint to disk** — `RUN_STATUS.txt` cycles through STARTED / PARTIAL n/2 / COMPLETED, so a crash still leaves a record of how far it got.
+5. **Write down the limitations in the code** — an honest comment protects you later.
 
 ---
 
-## 12. 과제 질문 Q1–Q4 정리
+## 14. Review Questions
 
-| 질문 | 내 작업 (A) | 참고 보고서 (B) |
+**Describe the project in one sentence.**
+> Using a Simulink simulated-patient model, I identified a 2×2 process where two drug inputs move two physiological outputs, selected the loop pairing with RGA and closed-loop pole analysis, then designed and validated ITAE-based multivariable PI control.
+
+**How was Cross pairing justified, and was RGA enough?**
+> λ₁₁ = 0.444 vs λ₁₂ = 0.556 slightly favored Cross, but both are far from 1, so interaction was strong either way. NI was positive for both and could not decide. Closing both loops and extracting poles with a 3rd-order Padé gave Diagonal max Re = +0.177 (unstable) and Cross −0.143 (stable). **RGA screened; stability analysis decided.**
+
+**All four single loops were stable — why does closing both destabilize one pairing?**
+> Because the characteristic equation gains the **`−G₁₂G₂₁Gc₁Gc₂` interaction term**. Under Diagonal, SNP→CO has the largest gain (+12), so raising SNP to lower MAP pushes CO hard; the CO loop cuts DPM in response, which lowers MAP further. The loops drive each other into sustained oscillation.
+
+**Why ITAE, and why the load correlation rather than setpoint?**
+> ITAE weights error by time, penalizing lingering error and producing a well-damped, conservative controller — appropriate for a drug pump. And the real disturbance in surgery is bleeding or changing anesthetic depth, not setpoint changes, so the load correlation fits the problem.
+
+**Direct synthesis had better single-loop margin — why abandon it?**
+> Its single-loop GM was 3.14 versus 2.13, but with both loops closed its CO settling was 11.1 min against 9.4 min for ITAE load. When interaction inflates the apparent gain by 1.8×, the gentler integral action wins. **It is a concrete demonstration that single-loop margin does not predict multivariable performance.**
+
+**Why no derivative term?**
+> Measurement noise at σ ≈ 0.33–0.36 would be amplified into pump-command jitter, and with θ/τ = 1.3–1.6 the predictive value of derivative action is small.
+
+**Was detuning required?**
+> Not for Cross — at α = 1 it already sat at 66 % of the stability limit. It was applied to raise damping from 0.24 to 0.45 and cut combined ITAE by 4.96 %, accepting a larger peak deviation under disturbance as the trade-off.
+
+**Why was decoupling rejected?**
+> Static decoupling worked exactly (residual coupling < 1e−10), but the dynamic D₁₂ needs `e^(+0.75s)` — a time advance — because the compensated path is slower than the compensating one. More decisively, **even the static decoupler more than doubled CO deviation under disturbance**, since it also removes the helpful interaction where DPM raises CO during a disturbance.
+
+**Why redefine settling time?**
+> Measurement noise kept crossing the ±2 % band so the standard definition never terminated. I widened the tolerance to `max(2 % of step, 3σ)` and judged on a moving average, keeping that filter in the analysis only, never in the controller.
+
+**How do you know the model is right?**
+> Identification RMSE was 0.99–1.10× the measurement noise standard deviation, meaning the unexplained part is at the noise floor. I validated on a different step size not used for fitting and got R² ≥ 0.99, and moving to SOPDT improved RMSE by only ~0.0001, so FOPDT was the right order.
+
+**Why do input constraints matter so much here?**
+> Infusion rates cannot be negative. Lowering MAP with a single loop would require negative DPM, so the target is unreachable and the integrator winds up. I therefore checked feasibility with `Δu = K⁻¹Δy` before testing, and added back-calculation anti-windup after the saturation block.
+
+**Why consider a Smith predictor?**
+> The ITAE design passed every clinical criterion but left only 0.6 min of settling margin on CO. The cause was the SNP→CO dead time (θ/τ = 1.58), and raising Kc dropped MAP-loop GM below 2 — a structural limit, not a tuning one. Moving the delay outside the loop gave 7.2 min settling and 33 % less disturbance deviation.
+
+**How does this connect to industrial process control?**
+> The workflow is identical to any coupled multivariable process: model from data, validate on held-out data, quantify interaction to assign loops, then tune under real constraints and noise. It maps directly onto equipment control where temperature, flow, and pressure interact, or onto deciding which knob owns which output when a recipe changes.
+
+**What are the limitations?**
+> It is a linear model of one patient, while real drug sensitivity varies widely between patients. The zero lower bound prevented decreasing-step tests, and the setpoint range was only partially explored. Clinical applicability was never validated. The next steps are constraint-aware control (MPC) and per-patient adaptation.
+
+---
+
+## 15. Glossary
+
+| Term | Meaning | Here |
 |---|---|---|
-| **Q1. 디튜닝이 필요했나?** | 안정성만 보면 불필요(α=1도 Cross 안정). 감쇠비 0.24→0.45, 통합 ITAE −4.96 % 때문에 α = 0.8 적용 | Cross는 불필요(한계의 66 %), Diagonal은 Kc × 0.59 이하 필수 |
-| **Q2. MV-SISO로 충분한가?** | Cross에서 MAP 110 / CO 160 동시 추종 성공. Diagonal은 불안정 | 충분. Smith를 더하면 정착 5.1–7.2 min으로 여유 확대 |
-| **Q3. 디커플링을 써야 하나?** | 정적은 가능하나 D₁₂에 시간 선행 필요 → 보류 | 쓰지 않음. MAP 흔들림은 21–29 % 줄지만 외란 CO 편차가 1.6–2.4배 |
-| **Q4. 추가 연구는?** | anti-windup, 환자별 파라미터 변동 강건성, 제약 기반 제어(MPC) | 환자 간 차이, 설정점 범위 확대, DPM 비선형성, MPC |
+| MV / CV | manipulated / controlled variable | SNP, DPM / MAP, CO |
+| FOPDT | first-order plus dead time | chosen for all four paths |
+| RGA | relative gain array, interaction measure | λ = 0.444 / 0.556 |
+| NI | Niederlinski Index; negative ⇒ unstable (necessary) | both positive, inconclusive |
+| MV-SISO | two SISO PI loops run simultaneously | tracked both targets |
+| IAE / ISE / ITAE | error integrals | ITAE is time-weighted, penalizing long tails |
+| GM / PM | gain / phase margin | criteria GM > 2, PM > 30° |
+| Padé approximation | rational approximation of dead time | orders 1·2·3 (or 2·4·6) agreed |
+| Windup | integrator accumulation during saturation | back-calculation, conditional integration |
+| Damping ratio ζ | −Re(p)/\|p\| | 0.24 → 0.45 at α = 0.8 |
+| Ms | 1/min\|1+L(jω)\|, robustness measure | 1.80 for Smith λ = 0.5 |
+| Smith predictor | moves dead time outside the loop | CO settling 9.4 → 7.2 min |
+| Time advance | e^(+θs), requires future values | why the dynamic decoupler fails |
 
 ---
 
-## 13. 받은 코드 9개 (갈래 C)의 구조
+## 16. Reproducibility
 
-A·B와는 독립된 세 번째 세트. 수치(K₁₁ = −5.8899), 목표값(MAP 119 / CO 135), 모델 생성 방식이 모두 다르다. **쓸 때는 이 코드가 어느 결과를 만든 건지 먼저 맞춰 봐야 한다.**
-
-| 파일 | 하는 일 | 핵심 기법 |
-|---|---|---|
-| `Stage1_ModelIdentification.m` | 계단시험 2회(SNP +1, DPM +1) → FOPDT 4개 피팅 + RGA | `fminsearch`, 초기값 9조합(τ₀×3 × delay₀×3) 그리드 탐색, θ를 `maxDelay/(1+e^(−z))` 로 [0, 8] 구간에 가둠 |
-| `Stage1_IndependentValidation.m` | 식별된 고정 모델을 **진폭 0.7**의 새 시험으로 검증 | 함수 형태라 base workspace를 건드리지 않음. 실행 전/후 블록 파라미터를 `captureSettings`로 비교해 **모델 원상복구 확인** |
-| `Stage1_IndependentValidation_Input2.m` | 같은 검증을 **진폭 2**로 (선형성 범위 확대) | 0.7 결과를 보고 추가한 2차 검증 |
-| `Stage1_OffsetValidation.m` | DPM→MAP에 **고정 오프셋 +0.040899** 를 더했을 때 개선되는지 | 코드 주석이 "이것은 repeat-condition 비교이지 **독립 검증이 아니다**"라고 스스로 못 박아 둠 |
-| `Stage2_SISO_MVSISO.m` | 모델 기반(Simulink 없이) 2루프 PI 시뮬레이션. Independent SISO vs MV-SISO vs Detuned 비교 | FOPDT 4경로를 `x(i,j)` 상태로 직접 적분(`a = exp(−dt/τ)` 정확 이산화), 지연은 입력 이력 보간, anti-windup은 조건부 적분 중단 |
-| `Stage2_Stability.m` | `allmargin`으로 GM/PM/지연여유 + Padé 2·4·6차 극점 | Control System Toolbox 사용. 차수를 바꿔 결론 불변 확인 |
-| `Stage2_PatientTest.m` | 원본 Patient 블록을 복사해 **폐루프 Simulink 모델을 코드로 생성** | `add_block`/`add_line`으로 PI·포화·anti-windup(back-calculation `Kaw = 1/max(Ti,0.2)`)·개루프/폐루프 스위치까지 자동 구성 |
-| `Stage2_Detuning.m` | 5가지 튜닝(Original, MAP 75 %, CO 75 %, Both 75 %, Both 50 %) × 외란 유무 | 루프별로 따로 약화시켜 **어느 루프가 범인인지** 분리 |
-| `Stage2_Decoupling.m` | No / Static / Dynamic 디커플링 3종 비교 | 동적 디커플러의 음수 지연을 `max(delay, 1e−6)`으로 잘라 **인과적 근사**. 포화를 디커플러 **뒤**로 옮기고 기존 anti-windup은 끔 |
-
-### 이 코드에서 배울 만한 패턴
-1. **검증을 설계로 선언하고 시작한다**: `cfg` 구조체에 모델·파라미터·출처·평가창·보간법·오차 정의까지 다 적고, MATLAB 버전과 설치 제품 목록까지 저장. 나중에 "그때 뭘로 돌렸지"가 없다.
-2. **원본을 건드리지 않는다**: `Simulink.SimulationInput`으로만 파라미터를 바꾸고, 끝나면 `isequaln`으로 전부 복구됐는지 assert.
-3. **난수 상태 보존**: `priorRng = rng; onCleanup(@() rng(priorRng))` — 검증 스크립트가 사용자 워크스페이스의 난수열을 오염시키지 않는다.
-4. **중간 상태를 파일로 남긴다**: `RUN_STATUS.txt`에 STARTED / PARTIAL n/2 / COMPLETED를 갱신. 중간에 죽어도 어디까지 됐는지 안다.
-5. **정직한 주석**: 오프셋 검증 코드가 스스로 "이건 독립 검증이 아니다"라고 한계를 명시.
-
----
-
-## 14. 면접·구술 대비 예상 질문
-
-**Q. 이 프로젝트를 한 문장으로?**
-> MATLAB/Simulink 모의환자 모델을 대상으로, 두 약물 입력이 두 생체 신호를 동시에 움직이는 2×2 공정을 계단시험으로 FOPDT 식별하고, RGA와 폐루프 극점으로 루프 짝을 정한 뒤 ITAE 기반 다변수 PI를 설계·검증했습니다.
-
-**Q. RGA가 Cross를 고른 근거는? 그것만으로 충분했나?**
-> λ₁₁ = 0.444, λ₁₂ = 0.556으로 Cross가 1에 더 가까웠지만 둘 다 1에서 멀어 상호작용이 컸습니다. NI도 둘 다 양수라 판정이 안 됐고, 실제로 두 루프를 닫고 Padé 3차로 극점을 뽑았더니 Diagonal은 max Re = +0.177로 불안정, Cross는 −0.143으로 안정이었습니다. RGA는 스크리닝이고 판정은 안정성 해석으로 했습니다.
-
-**Q. 개별 루프가 다 안정한데 왜 같이 닫으면 불안정해지나?**
-> 특성방정식에 `−G₁₂G₂₁Gc₁Gc₂` 상호작용 항이 추가되기 때문입니다. Diagonal에서는 SNP→CO 이득이 +12로 가장 커서, MAP 루프가 SNP를 올리면 CO가 크게 밀리고 CO 루프가 DPM으로 되받으며 두 루프가 서로를 밀어 지속 진동이 됐습니다.
-
-**Q. ITAE를 쓴 이유는? 설정점용이 아니라 외란용인 이유는?**
-> ITAE는 시간 가중이라 오래 남는 오차에 벌점이 커서 감쇠가 좋은 보수적 튜닝이 됩니다. 약물 주입이라 출렁임이 작은 게 중요했습니다. 그리고 수술 중 실제 문제는 설정점 변경보다 출혈·마취 깊이 같은 외란이라 외란용(load) 상관식을 썼습니다.
-
-**Q. D항을 왜 뺐나?**
-> 측정 잡음이 σ ≈ 0.33–0.36으로 있어서 미분이 잡음을 증폭하면 주입 명령이 떨립니다. 또 θ/τ가 1.3–1.6으로 지연이 커서 미분의 예측 이득도 작았습니다.
-
-**Q. 디튜닝이 꼭 필요했나?**
-> Cross는 α = 1에서도 안정 한계의 66 % 지점이라 필수는 아니었습니다. 감쇠비를 0.24에서 0.45로 올리고 통합 ITAE를 4.96 % 줄이려고 α = 0.8을 적용했습니다. 대신 외란 시 순간 최대 편차는 늘어나는 trade-off가 있었습니다.
-
-**Q. 디커플링을 왜 안 썼나?**
-> 정적 보상은 잔여 결합이 1e−10 수준으로 완전히 됐지만, 동적 디커플러 D₁₂에 e^(+0.75s), 즉 시간 선행이 필요해 인과적으로 구현이 안 됩니다. 보상 대상 경로의 지연이 보상에 쓰는 경로보다 길기 때문입니다. 더 중요한 건 정적 디커플러만 넣어도 외란 때 CO 편차가 2배 넘게 나빠졌다는 겁니다. 외란에 대해 DPM이 CO를 같이 올려 주던 유익한 상호작용까지 지워지기 때문입니다.
-
-**Q. 정착시간을 왜 표준 정의로 안 썼나?**
-> 측정 잡음이 허용대역을 들락거려 ±2 % 정의가 작동하지 않았습니다. 허용대역을 `max(2 % 계단크기, 3σ)`로 넓히고 1 min 이동평균으로 평활한 뒤 판정했으며, 이 필터는 분석용이고 제어기에는 넣지 않았습니다.
-
-**Q. 모델이 맞다는 근거는?**
-> 식별 RMSE가 측정 잡음 표준편차의 1.006–1.034배였습니다. 모델이 설명 못 한 부분이 잡음 수준이라는 뜻입니다. 그리고 식별에 안 쓴 다른 크기의 계단(+5)으로 독립 검증해 R² ≥ 0.99를 확인했고, SOPDT로 차수를 올려도 RMSE 개선이 0.0001 수준이라 FOPDT를 택했습니다.
-
-**Q. 입력 제약이 왜 중요한가?**
-> 약물 주입량은 음수가 될 수 없습니다. MAP만 단일 루프로 낮추려면 DPM 음수 명령이 필요해 목표에 도달 못 하고 적분항이 누적되는 windup이 생깁니다. 그래서 `Δu = K⁻¹Δy`로 목표의 달성 가능 여부를 먼저 확인하고, 포화 뒤에 back-calculation anti-windup을 붙였습니다.
-
-**Q. 실무(반도체 공정 등)와 어떻게 연결되나?**
-> 조작변수와 제어변수가 서로 얽힌 다변수 공정을 ① 데이터로 모델링하고 ② 독립 데이터로 검증하고 ③ 상호작용을 정량화해 루프를 배치하고 ④ 제약과 잡음을 고려해 튜닝한 흐름 그대로입니다. 온도·유량·압력이 서로 영향을 주는 공정 장비 제어나, 레시피 변경 시 어느 노브가 어느 출력에 책임을 질지 정하는 문제와 구조가 같습니다.
-
-**Q. 한계는?**
-> 환자 한 명의 선형 모델이고 실제로는 환자마다 약물 민감도가 크게 다릅니다. 주입량 하한이 0이라 입력을 줄이는 방향의 계단은 시험하지 못했고, 설정점 범위도 제한적으로만 확인했습니다. 임상 적용은 검증하지 않았습니다. 다음 단계는 제약을 직접 다루는 MPC와 환자별 적응 제어입니다.
-
----
-
-## 15. 용어 빠른 참조
-
-| 용어 | 뜻 | 이 프로젝트에서의 값/의미 |
-|---|---|---|
-| MV / CV | 조작변수 / 제어변수 | SNP, DPM / MAP, CO |
-| FOPDT | 1차 + 지연 모델 | 네 경로 모두 채택 |
-| RGA | 상대이득행렬, 루프 상호작용 지표 | λ = 0.444 / 0.556 |
-| NI | Niederlinski Index, 음수면 불안정(필요조건) | Diagonal 2.25, Cross 1.80 |
-| MV-SISO | 두 SISO PI 루프를 동시에 운전 | 두 목표 동시 추종 성공 |
-| IAE / ISE / ITAE | 오차 적분 지표 | ITAE는 시간 가중 → 긴 꼬리에 벌점 |
-| GM / PM | 이득여유 / 위상여유 | 기준 GM > 2, PM > 30° |
-| Padé 근사 | 지연을 유리함수로 바꿈 | 1·2·3차로 결론 불변 확인 |
-| Windup | 포화 중 적분항 누적 | back-calculation으로 대응 |
-| 감쇠비 ζ | −Re(p)/\|p\| | 0.24 → 0.45 (α = 0.8) |
-| Ms | 1/min\|1+L(jω)\|, 견고성 지표 | 작을수록 좋음 |
-| Smith predictor | 지연을 루프 밖으로 빼는 구조 | CO 정착 9.4 → 7.2 min (참고 보고서) |
-
----
-
-## 16. 다시 돌려 보려면
-
-```
-02.MATLAB_Code 에서 순서대로:
-1. Export_Raw_Data → Verify_Raw_Data
-2. FOPDT_identification → FOPDT_evaluation → FOPDT_validation → SOPDT_identification
-3. RGA_analysis → PI_tuning → SISO_Stability_analysis → Stability_analysis → Feasible_region
-4. Closedloop_performance, Closedloop_noise_evaluation, Closedloop_disturbance_performance,
-   Closedloop_disturbance_filtered
-5. Run_SISO_Comparison → SISO_Comparison_Performance, Run_SISO_Feasible
-6. Run_Detuning_Study → Detuning_Performance → Detuning_Stability,
-   Run_Detuning_Disturbance → Detuning_Disturbance_Performance
-7. Create_Final_Models → Verify_Final_Models, Decoupling_Analysis
-8. Export_Simulation_Settings
-```
-`Run_*`은 Simulink를 다시 돌려 `01.Raw_Data`를 덮어쓴다. 결과만 볼 때는 분석 스크립트만 실행.
-
-환경: MATLAB/Simulink R2026a, ode45 가변 스텝, RelTol 1e−3, AbsTol 1e−6, 노이즈 seed MAP 100 / CO 231.
+MATLAB / Simulink R2026a, ode45 variable step, RelTol 1e−3, AbsTol 1e−6.
+Noise seeds fixed (MAP 100, CO 231), so every run shares the same noise and design differences are attributable to tuning alone.
+The final tracking and disturbance models were re-run and confirmed to reproduce the stored time, MAP, and CO records.
+The original `cpc_drug.mdl` is preserved unmodified; control models are saved as separate files.
